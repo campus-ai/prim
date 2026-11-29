@@ -550,8 +550,16 @@ async function detachedDaemonStop(): Promise<void> {
   if (!process.exitCode) process.exitCode = EXIT_BOOTING;
 }
 
+/** Say when the daemon was staged without the keyring it reads saved credentials with. */
+function reportKeyringProblem(result: { runtime?: { keyringProblem?: string } }): void {
+  if (result.runtime?.keyringProblem) {
+    process.stderr.write(`[prim] ⚠ ${result.runtime.keyringProblem}\n`);
+  }
+}
+
 async function macDaemonStart(forceRestart = false): Promise<void> {
   const result = await ensureMacDaemon({ explicitlyStarted: true, forceRestart });
+  reportKeyringProblem(result);
   const serviceReady = result.state === "running";
   const expectedVersion = result.runtime?.manifest.version;
   const snapshot =
@@ -963,6 +971,7 @@ async function daemonEnsure(): Promise<CurrentDaemonEnsureResult> {
     return { disabled };
   }
   const result = await ensureMacDaemon();
+  reportKeyringProblem(result);
   // Ensure never gated on health; one best-effort snapshot only lets the line
   // report a backlog that is draining, held back, or failing.
   const snapshot = result.state === "running" ? await requestStatusSnapshot() : null;

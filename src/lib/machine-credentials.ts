@@ -35,6 +35,7 @@ import {
   verifyMachineIdentity,
 } from "./machine-protocol.js";
 import { withMachineCooldown } from "./machine-retry.js";
+import { keyringLoaderPath } from "./native-keyring.js";
 import { primConfigDirectory } from "./paths.js";
 import {
   acquireSessionCredential,
@@ -194,18 +195,12 @@ function readEnvironmentContext(
   }
 }
 
+type KeyringModule = typeof import("@napi-rs/keyring");
+
 function keyringEntry(key: string): SecretEntry {
   // Copied runtimes own their native loader and binary; never depend on the npm cache.
-  let directory = dirname(fileURLToPath(import.meta.url));
-  for (let depth = 0; depth < 5; depth++) {
-    const loader = join(directory, "native", "keyring.cjs");
-    if (existsSync(loader)) {
-      const module = require(loader) as typeof import("@napi-rs/keyring");
-      return new module.AsyncEntry(SERVICE, key, { linux: { store: "secret-service" } });
-    }
-    directory = dirname(directory);
-  }
-  const module = require("@napi-rs/keyring") as typeof import("@napi-rs/keyring");
+  const loader = keyringLoaderPath(dirname(fileURLToPath(import.meta.url)));
+  const module: KeyringModule = loader ? require(loader) : require("@napi-rs/keyring");
   return new module.AsyncEntry(SERVICE, key, { linux: { store: "secret-service" } });
 }
 

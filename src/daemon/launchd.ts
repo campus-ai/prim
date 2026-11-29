@@ -27,7 +27,7 @@ import { withFileLock } from "../lib/file-lock.js";
 import { stableNodePath } from "../lib/hook-runtime.js";
 import { environmentCredentials } from "../lib/machine-credentials.js";
 import { MachineAuthError } from "../lib/machine-protocol.js";
-import { KEYRING_LOADER, keyringNativeBinary } from "../lib/native-keyring.js";
+import { DAEMON_KEYRING_DIR, KEYRING_LOADER, keyringNativeBinary } from "../lib/native-keyring.js";
 import { primConfigDirectory } from "../lib/paths.js";
 import { processIsAlive } from "../lib/process-liveness.js";
 import { compareSemver } from "../lib/semver.js";
@@ -103,6 +103,8 @@ export interface StageRuntimeResult {
   manifest: RuntimeManifest;
   paths: RuntimePaths;
   daemonPath: string;
+  /** Why the daemon's keyring loader and binary could not be staged, when they could not. */
+  keyringProblem?: string;
 }
 
 export interface LaunchAgentConfig {
@@ -395,50 +397,45 @@ function atomicSymlink(target: string, linkPath: string): void {
 /**
  * The native credential store the staged daemon loads. It sits in the data
  * folder beside runtime/, not inside a release, so release folders keep the
- * two-file layout every build recognises (and can uninstall). The daemon's
- * upward search for native/keyring.cjs reaches it from runtime/releases/<id>.
+ * two-file layout every build recognises (and can uninstall). The staged
+ * daemon looks only here (keyringLoaderPath); earlier daemons never look here.
  */
 function nativeKeyringPaths(paths: RuntimePaths) {
-  const dir = join(paths.dataDir, "native");
+  const dir = join(paths.dataDir, DAEMON_KEYRING_DIR);
   return { dir, loader: join(dir, "keyring.cjs"), binary: join(dir, "keyring.node") };
 }
 
 const NATIVE_TEMPORARY_RE = /^keyring\.(?:cjs|node)\.tmp-\d+-\d+$/u;
+/** Finder writes .DS_Store into any folder it opens; it is not foreign content. */
+const NATIVE_ENTRIES = new Set(["keyring.cjs", "keyring.node", ".DS_Store"]);
 
-function stagedKeyringBinary(options: StageRuntimeOptions): string | null {
-  if (options.keyringBinary !== undefined) return options.keyringBinary;
-  try {
-    return keyringNativeBinary();
-  } catch {
-    // Without the optional platform package the daemon runs as before and
-    // loads @napi-rs/keyring itself when it first needs saved credentials.
-    return null;
+function copyKeyringBinary(paths: RuntimePaths, options: StageRuntimeOptions): void {
+  const source =
+    options.keyringBinary === undefined ? keyringNativeBinary() : options.keyringBinary;
+  if (!source) {
+    throw new Error("the keyring binary was not found");
   }
-}
-
-/** Copy the keyring loader and binary into the data folder when they differ. */
-function stageNativeKeyring(paths: RuntimePaths, options: StageRuntimeOptions): void {
-  const source = stagedKeyringBinary(options);
-  if (!source) return;
   const native = nativeKeyringPaths(paths);
-  mkdirSync(native.dir, { recursive: true, mode: RUNTIME_DIR_MODE });
+  mkdirSync(paths.dataDir, { recursive: true, mode: RUNTIME_DIR_MODE });
+  try {
+    mkdirSync(native.dir, { mode: RUNTIME_DIR_MODE });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const directory = lstatSync(native.dir);
+  if (!directory.isDirectory()) {
+    throw new Error(`${native.dir} is not a directory`);
+  }
   chmodSync(native.dir, RUNTIME_DIR_MODE);
   const digest = sha256File(source);
-  let current: string | null = null;
-  try {
-    current = lstatSync(native.binary).isFile() ? sha256File(native.binary) : null;
-  } catch {
-    // Missing: copied below.
-  }
-  if (current !== digest) {
+  const existing = lstatIfPresent(native.binary);
+  if (!existing?.isFile() || sha256File(native.binary) !== digest) {
     const temp = `${native.binary}.tmp-${process.pid}-${Date.now()}`;
     try {
       copyFileSync(source, temp);
       chmodSync(temp, RUNTIME_FILE_MODE);
       if (sha256File(temp) !== digest) {
-        throw new Error(
-          "cannot stage runtime: native credential store changed while it was copied",
-        );
+        throw new Error("the keyring binary changed while it was copied");
       }
       // A running daemon keeps the binary it already loaded; rename never edits it in place.
       renameSync(temp, native.binary);
@@ -446,9 +443,26 @@ function stageNativeKeyring(paths: RuntimePaths, options: StageRuntimeOptions): 
       rmSync(temp, { force: true });
       throw error;
     }
+  } else {
+    chmodSync(native.binary, RUNTIME_FILE_MODE);
   }
   // The loader goes last: the daemon looks for it, so it never finds a loader without its binary.
   atomicWrite(native.loader, KEYRING_LOADER, RUNTIME_FILE_MODE);
+}
+
+/**
+ * Copy the keyring loader and binary into the data folder when they differ.
+ * Never fails staging: without them the daemon still runs, as before this
+ * store existed, and loads @napi-rs/keyring itself. The returned problem is
+ * reported to whoever ran the ensure.
+ */
+function stageNativeKeyring(paths: RuntimePaths, options: StageRuntimeOptions): string | undefined {
+  try {
+    copyKeyringBinary(paths, options);
+    return undefined;
+  } catch (error) {
+    return `daemon credential store not staged (${error instanceof Error ? error.message : String(error)}); the daemon may not read credentials saved in the keychain`;
+  }
 }
 
 function assertOwnedNativeKeyring(paths: RuntimePaths): void {
@@ -459,8 +473,7 @@ function assertOwnedNativeKeyring(paths: RuntimePaths): void {
     throw new Error(`refusing to remove non-directory native credential store at ${native.dir}`);
   }
   const unexpected = readdirSync(native.dir).filter(
-    (entry) =>
-      entry !== "keyring.cjs" && entry !== "keyring.node" && !NATIVE_TEMPORARY_RE.test(entry),
+    (entry) => !NATIVE_ENTRIES.has(entry) && !NATIVE_TEMPORARY_RE.test(entry),
   );
   if (unexpected.length > 0) {
     throw new Error(
@@ -484,7 +497,7 @@ export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeRes
   if (!daemonSource || !existsSync(daemonSource)) {
     throw new Error("cannot stage runtime: prim-daemon-server bundle is unavailable");
   }
-  stageNativeKeyring(paths, options);
+  const keyringProblem = stageNativeKeyring(paths, options);
   // A version-stable PATH alias of the running node, as the hook runtime pins
   // (stableNodePath): a versioned real path such as Homebrew's Cellar is
   // deleted by an upgrade, leaving a launcher whose `exec` can never succeed.
@@ -522,6 +535,7 @@ export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeRes
       manifest,
       paths,
       daemonPath: currentDaemon,
+      ...(keyringProblem ? { keyringProblem } : {}),
     };
   }
 
@@ -569,6 +583,7 @@ export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeRes
     manifest: desired,
     paths,
     daemonPath: join(releaseDir, desired.daemonFile),
+    ...(keyringProblem ? { keyringProblem } : {}),
   };
 }
 
