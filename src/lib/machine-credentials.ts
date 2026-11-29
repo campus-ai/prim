@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import type { AsyncEntry } from "@napi-rs/keyring";
 import { atomicWriteFile } from "./atomic-file.js";
 import { withFileLock } from "./file-lock.js";
+import { selectedHookRuntimeKeyringLoader } from "./hook-runtime.js";
 import { acquireBrokerCredential, forwardBrokerRequest } from "./machine-broker.js";
 import {
   MachineAuthError,
@@ -35,8 +36,7 @@ import {
   verifyMachineIdentity,
 } from "./machine-protocol.js";
 import { withMachineCooldown } from "./machine-retry.js";
-import { keyringLoaderPath } from "./native-keyring.js";
-import { primConfigDirectory } from "./paths.js";
+import { type PrimConfigDirectoryOptions, primConfigDirectory } from "./paths.js";
 import {
   acquireSessionCredential,
   cachedSessionCredential,
@@ -195,12 +195,33 @@ function readEnvironmentContext(
   }
 }
 
-type KeyringModule = typeof import("@napi-rs/keyring");
+/**
+ * The keyring loader for code in `start`, or undefined to load @napi-rs/keyring
+ * by name. Copied runtimes own their native loader and binary; never depend on
+ * the npm cache. Code with neither (the launchd daemon, staged alone) uses the
+ * selected hook runtime's, which reads the same Keychain entry.
+ */
+export function keyringLoaderPath(
+  start: string,
+  options: PrimConfigDirectoryOptions = {},
+): string | undefined {
+  let directory = start;
+  for (let depth = 0; depth < 5; depth++) {
+    const loader = join(directory, "native", "keyring.cjs");
+    if (existsSync(loader)) return loader;
+    directory = dirname(directory);
+  }
+  try {
+    createRequire(join(start, "noop.js")).resolve("@napi-rs/keyring");
+    return undefined;
+  } catch {
+    return selectedHookRuntimeKeyringLoader(options);
+  }
+}
 
 function keyringEntry(key: string): SecretEntry {
-  // Copied runtimes own their native loader and binary; never depend on the npm cache.
   const loader = keyringLoaderPath(dirname(fileURLToPath(import.meta.url)));
-  const module: KeyringModule = loader ? require(loader) : require("@napi-rs/keyring");
+  const module = require(loader ?? "@napi-rs/keyring") as typeof import("@napi-rs/keyring");
   return new module.AsyncEntry(SERVICE, key, { linux: { store: "secret-service" } });
 }
 
