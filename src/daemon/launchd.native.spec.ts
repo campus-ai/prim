@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -12,6 +14,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { keyringNativeBinary } from "../lib/native-keyring.js";
 import { removeDaemonRuntime, stageRuntime } from "./launchd.js";
 
 const temporaryRoots: string[] = [];
@@ -22,15 +25,20 @@ function sha256(value: string | Buffer): string {
 function mode(path: string): number {
   return statSync(path).mode & 0o777;
 }
-function stagingOptions() {
+function temporaryRoot(): string {
   const root = mkdtempSync(join(tmpdir(), "prim-launchd-native-"));
   temporaryRoots.push(root);
+  return root;
+}
+function stagingOptions() {
+  const root = temporaryRoot();
   const homeDir = join(root, "home");
   const daemonSource = join(root, "daemon.js");
   const nodePath = join(root, "node");
   writeFileSync(daemonSource, "daemon-v1\n");
   writeFileSync(nodePath, "#!/bin/sh\n", { mode: 0o700 });
   return {
+    root,
     daemonSource,
     nodePath,
     version: "1.2.3",
@@ -38,76 +46,113 @@ function stagingOptions() {
     env: { XDG_DATA_HOME: join(homeDir, "data") },
   };
 }
+/** The search keyringEntry (machine-credentials.ts) makes from the staged daemon's folder. */
+function loaderFoundBy(daemonPath: string): string | undefined {
+  let directory = dirname(daemonPath);
+  for (let depth = 0; depth < 5; depth++) {
+    const loader = join(directory, "native", "keyring.cjs");
+    if (existsSync(loader)) return loader;
+    directory = dirname(directory);
+  }
+  return undefined;
+}
+function removal(options: ReturnType<typeof stagingOptions>) {
+  return { homeDir: options.homeDir, env: options.env, uid: 501 };
+}
 
 afterEach(() => {
   for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-describe("native credential store in the daemon runtime", () => {
-  it("stages the keyring loader and binary where the staged daemon looks for them", () => {
+describe("native credential store for the launchd daemon", () => {
+  it("stages the keyring where the staged daemon finds it, leaving the release layout as it was", () => {
     const options = stagingOptions();
     const staged = stageRuntime(options);
-    const releaseDir = dirname(staged.daemonPath);
-    const nativeDir = join(releaseDir, "native");
-    // The daemon resolves native/keyring.cjs from the folders above its own file.
+    const nativeDir = join(staged.paths.dataDir, "native");
     const loader = join(nativeDir, "keyring.cjs");
     const binary = join(nativeDir, "keyring.node");
-    expect(readdirSync(releaseDir).sort()).toEqual([
-      "manifest.json",
-      "native",
-      "prim-daemon-server",
-    ]);
+
+    expect(loaderFoundBy(staged.daemonPath)).toBe(realpathSync(loader));
     expect(readdirSync(nativeDir).sort()).toEqual(["keyring.cjs", "keyring.node"]);
     expect([nativeDir, loader, binary].map(mode)).toEqual([0o700, 0o600, 0o600]);
-    expect(staged.manifest.native).toEqual({
-      "native/keyring.cjs": sha256(readFileSync(loader)),
-      "native/keyring.node": sha256(readFileSync(binary)),
-    });
+    expect(sha256(readFileSync(binary))).toBe(sha256(readFileSync(keyringNativeBinary())));
     const keyring = createRequire(staged.daemonPath)(loader) as { AsyncEntry?: unknown };
     expect(typeof keyring.AsyncEntry).toBe("function");
 
+    // Every earlier build stages, and recognises, exactly these two files and manifest keys.
+    expect(readdirSync(dirname(staged.daemonPath)).sort()).toEqual([
+      "manifest.json",
+      "prim-daemon-server",
+    ]);
+    expect(Object.keys(staged.manifest)).toEqual([
+      "schemaVersion",
+      "version",
+      "nodePath",
+      "daemonFile",
+      "daemonSha256",
+      "stagedAt",
+    ]);
     expect(stageRuntime(options)).toMatchObject({ changed: false, daemonPath: staged.daemonPath });
   });
 
-  it("restages a current runtime whose native credential store is missing", () => {
+  it("puts back a missing keyring binary on the next ensure without restaging the daemon", () => {
     const options = stagingOptions();
     const staged = stageRuntime(options);
-    rmSync(join(dirname(staged.daemonPath), "native", "keyring.node"));
+    rmSync(join(staged.paths.dataDir, "native", "keyring.node"));
 
-    const repaired = stageRuntime(options);
-    expect(repaired.changed).toBe(true);
-    expect(repaired.daemonPath).not.toBe(staged.daemonPath);
-    expect(existsSync(join(dirname(repaired.daemonPath), "native", "keyring.node"))).toBe(true);
+    expect(stageRuntime(options)).toMatchObject({ changed: false, daemonPath: staged.daemonPath });
+    expect(existsSync(join(staged.paths.dataDir, "native", "keyring.node"))).toBe(true);
   });
 
-  it("restages a runtime that was staged as a manifest and a daemon alone", () => {
+  it("still stages and starts the daemon when the keyring binary cannot be found", () => {
     const options = stagingOptions();
-    const staged = stageRuntime(options);
-    const releaseDir = dirname(staged.daemonPath);
-    const { native: _native, ...twoFileManifest } = staged.manifest;
-    writeFileSync(
-      join(releaseDir, "manifest.json"),
-      `${JSON.stringify(twoFileManifest, null, 2)}\n`,
-    );
-    rmSync(join(releaseDir, "native"), { recursive: true });
-
-    const restaged = stageRuntime(options);
-    expect(restaged.changed).toBe(true);
-    expect(restaged.daemonPath).not.toBe(staged.daemonPath);
-    expect(existsSync(join(dirname(restaged.daemonPath), "native", "keyring.cjs"))).toBe(true);
+    const staged = stageRuntime({ ...options, keyringBinary: null });
+    expect(existsSync(staged.daemonPath)).toBe(true);
+    expect(existsSync(join(staged.paths.dataDir, "native"))).toBe(false);
   });
 
-  it("removes a staged runtime with its native files, but not one holding foreign files", async () => {
+  it("uninstalls a runtime holding releases from earlier builds beside the current one", async () => {
+    const options = stagingOptions();
+    const first = stageRuntime(options);
+    writeFileSync(options.daemonSource, "daemon-v2\n");
+    const second = stageRuntime({ ...options, version: "1.2.4" });
+    expect(readdirSync(first.paths.releasesDir)).toHaveLength(2);
+    expect(dirname(second.daemonPath)).not.toBe(dirname(first.daemonPath));
+
+    await expect(removeDaemonRuntime(removal(options))).resolves.toMatchObject({ changed: true });
+    expect(existsSync(first.paths.runtimeDir)).toBe(false);
+    expect(existsSync(join(first.paths.dataDir, "native"))).toBe(false);
+  });
+
+  it("refuses to remove a native folder holding foreign files", async () => {
     const options = stagingOptions();
     const staged = stageRuntime(options);
-    const foreign = join(dirname(staged.daemonPath), "native", "foreign.txt");
+    const foreign = join(staged.paths.dataDir, "native", "foreign.txt");
     writeFileSync(foreign, "keep me\n");
-    const removal = { homeDir: options.homeDir, env: options.env, uid: 501 };
-    await expect(removeDaemonRuntime(removal)).rejects.toThrow("unrecognized daemon release");
+    await expect(removeDaemonRuntime(removal(options))).rejects.toThrow(
+      "native credential store with unrecognized entries",
+    );
     expect(readFileSync(foreign, "utf8")).toBe("keep me\n");
 
     rmSync(foreign);
-    await expect(removeDaemonRuntime(removal)).resolves.toMatchObject({ changed: true });
-    expect(existsSync(staged.paths.runtimeDir)).toBe(false);
+    await expect(removeDaemonRuntime(removal(options))).resolves.toMatchObject({ changed: true });
+    expect(existsSync(join(staged.paths.dataDir, "native"))).toBe(false);
+  });
+
+  it("never takes a keyring binary from a folder above the installed package", () => {
+    const project = temporaryRoot();
+    const packageRoot = join(project, "node_modules", "@primitive.ai", "prim");
+    mkdirSync(join(packageRoot, "dist"), { recursive: true });
+    writeFileSync(join(packageRoot, "package.json"), '{"name":"@primitive.ai/prim"}\n');
+    mkdirSync(join(project, "native"));
+    const planted = join(project, "native", "keyring.node");
+    writeFileSync(planted, "not prim's\n");
+
+    expect(keyringNativeBinary(join(packageRoot, "dist"))).not.toBe(planted);
+
+    mkdirSync(join(packageRoot, "native"));
+    const own = join(packageRoot, "native", "keyring.node");
+    writeFileSync(own, "a copied runtime's own\n");
+    expect(keyringNativeBinary(join(packageRoot, "dist"))).toBe(own);
   });
 });
