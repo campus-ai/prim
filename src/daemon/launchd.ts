@@ -27,6 +27,11 @@ import { withFileLock } from "../lib/file-lock.js";
 import { stableNodePath } from "../lib/hook-runtime.js";
 import { environmentCredentials } from "../lib/machine-credentials.js";
 import { MachineAuthError } from "../lib/machine-protocol.js";
+import {
+  KEYRING_LOADER,
+  KEYRING_NATIVE_FILES,
+  keyringNativeBinary,
+} from "../lib/native-keyring.js";
 import { primConfigDirectory } from "../lib/paths.js";
 import { processIsAlive } from "../lib/process-liveness.js";
 import { compareSemver } from "../lib/semver.js";
@@ -85,6 +90,7 @@ export interface RuntimeManifest {
   nodePath: string;
   daemonFile: "prim-daemon-server";
   daemonSha256: string;
+  native: Record<(typeof KEYRING_NATIVE_FILES)[number], string>;
   stagedAt: string;
 }
 
@@ -266,7 +272,8 @@ function readRuntimeManifest(path: string): RuntimeManifest | null {
       typeof parsed.nodePath !== "string" ||
       parsed.daemonFile !== "prim-daemon-server" ||
       typeof parsed.daemonSha256 !== "string" ||
-      !/^[a-f0-9]{64}$/u.test(parsed.daemonSha256)
+      !/^[a-f0-9]{64}$/u.test(parsed.daemonSha256) ||
+      !nativeDigests(parsed.native)
     ) {
       return null;
     }
@@ -284,6 +291,25 @@ function exactKeys(value: object, expected: readonly string[]): boolean {
   return actual.length === wanted.length && actual.every((key, index) => key === wanted[index]);
 }
 
+function nativeDigests(value: unknown): value is RuntimeManifest["native"] {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    exactKeys(value, KEYRING_NATIVE_FILES) &&
+    Object.values(value).every(
+      (digest) => typeof digest === "string" && /^[0-9a-f]{64}$/u.test(digest),
+    )
+  );
+}
+
+function nativeFilesMatch(releaseDir: string, native: RuntimeManifest["native"]): boolean {
+  return KEYRING_NATIVE_FILES.every((path) => {
+    const target = join(releaseDir, path);
+    return lstatSync(target).isFile() && sha256File(target) === native[path];
+  });
+}
+
 function readOwnedRuntimeManifest(releaseDir: string): RuntimeManifest | null {
   const manifestPath = join(releaseDir, "manifest.json");
   const daemonPath = join(releaseDir, "prim-daemon-server");
@@ -298,6 +324,7 @@ function readOwnedRuntimeManifest(releaseDir: string): RuntimeManifest | null {
         "nodePath",
         "daemonFile",
         "daemonSha256",
+        "native",
         "stagedAt",
       ])
     ) {
@@ -311,17 +338,25 @@ function readOwnedRuntimeManifest(releaseDir: string): RuntimeManifest | null {
       /[\r\n]/u.test(manifest.nodePath) ||
       manifest.daemonFile !== "prim-daemon-server" ||
       !/^[0-9a-f]{64}$/u.test(manifest.daemonSha256) ||
+      !nativeDigests(manifest.native) ||
       new Date(manifest.stagedAt).toISOString() !== manifest.stagedAt ||
       raw !== `${JSON.stringify(manifest, null, 2)}\n` ||
       !lstatSync(daemonPath).isFile() ||
-      sha256File(daemonPath) !== manifest.daemonSha256
+      sha256File(daemonPath) !== manifest.daemonSha256 ||
+      !lstatSync(join(releaseDir, "native")).isDirectory() ||
+      !nativeFilesMatch(releaseDir, manifest.native)
     ) {
       return null;
     }
     const entries = readdirSync(releaseDir).sort();
-    return entries.length === 2 &&
+    const nativeEntries = readdirSync(join(releaseDir, "native")).sort();
+    return entries.length === 3 &&
       entries[0] === "manifest.json" &&
-      entries[1] === "prim-daemon-server"
+      entries[1] === "native" &&
+      entries[2] === "prim-daemon-server" &&
+      nativeEntries.length === 2 &&
+      nativeEntries[0] === "keyring.cjs" &&
+      nativeEntries[1] === "keyring.node"
       ? manifest
       : null;
   } catch {
@@ -360,12 +395,16 @@ function sameRuntime(
     !current ||
     current.version !== desired.version ||
     !sameNode(current.nodePath, desired.nodePath) ||
-    current.daemonSha256 !== desired.daemonSha256
+    current.daemonSha256 !== desired.daemonSha256 ||
+    KEYRING_NATIVE_FILES.some((path) => current.native[path] !== desired.native[path])
   ) {
     return false;
   }
   try {
-    return sha256File(daemonPath) === desired.daemonSha256;
+    return (
+      sha256File(daemonPath) === desired.daemonSha256 &&
+      nativeFilesMatch(dirname(daemonPath), desired.native)
+    );
   } catch {
     return false;
   }
@@ -392,7 +431,8 @@ function atomicSymlink(target: string, linkPath: string): void {
 /**
  * Copy the standalone daemon entry into an immutable release directory,
  * then atomically repoint `runtime/current`. The manifest is written beside
- * it so the daemon can identify the staged version.
+ * it so the daemon can identify the staged version, and the native credential
+ * store is staged under `native/`, where the copied daemon looks for it.
  */
 export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeResult {
   const paths = runtimePaths(options);
@@ -412,6 +452,10 @@ export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeRes
     nodePath,
     daemonFile: "prim-daemon-server",
     daemonSha256: sha256File(daemonSource),
+    native: {
+      "native/keyring.cjs": createHash("sha256").update(KEYRING_LOADER).digest("hex"),
+      "native/keyring.node": sha256File(keyringNativeBinary()),
+    },
     stagedAt: (options.now?.() ?? new Date()).toISOString(),
   };
 
@@ -453,6 +497,15 @@ export function stageRuntime(options: StageRuntimeOptions = {}): StageRuntimeRes
     chmodSync(daemonTarget, RUNTIME_FILE_MODE);
     if (sha256File(daemonTarget) !== desired.daemonSha256) {
       throw new Error("cannot stage runtime: daemon bundle changed while it was copied");
+    }
+    const nativeDir = join(stagingDir, "native");
+    mkdirSync(nativeDir, { mode: RUNTIME_DIR_MODE });
+    chmodSync(nativeDir, RUNTIME_DIR_MODE);
+    writeFileSync(join(nativeDir, "keyring.cjs"), KEYRING_LOADER, { mode: RUNTIME_FILE_MODE });
+    copyFileSync(keyringNativeBinary(), join(nativeDir, "keyring.node"));
+    chmodSync(join(nativeDir, "keyring.node"), RUNTIME_FILE_MODE);
+    if (!nativeFilesMatch(stagingDir, desired.native)) {
+      throw new Error("cannot stage runtime: native credential store changed while it was copied");
     }
     const manifestTarget = join(stagingDir, "manifest.json");
     writeFileSync(manifestTarget, `${JSON.stringify(desired, null, 2)}\n`, {
