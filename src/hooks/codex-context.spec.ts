@@ -41,7 +41,10 @@ vi.mock("../lib/activation.js", () => ({
   decisionIngestionStatus: mocks.decisionIngestionStatus,
   repositoryBindingState: mocks.repositoryBindingState,
 }));
-vi.mock("../lib/bin-path.js", () => ({ packageVersion: mocks.packageVersion }));
+vi.mock("../lib/bin-path.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/bin-path.js")>()),
+  packageVersion: mocks.packageVersion,
+}));
 vi.mock("../lib/git.js", () => ({ gitToplevel: mocks.gitToplevel }));
 
 import type { DecisionFeedRow } from "../decisions/recent.js";
