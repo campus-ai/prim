@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.129](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.128...v0.1.0-alpha.129) (2026-12-01)
+
+
+### Bug Fixes
+
+* Daemon can't reach its keychain library ([#471](https://github.com/campus-ai/prim/issues/471)) ([f0838dc](https://github.com/campus-ai/prim/commit/f0838dc7f25616c3c882858b75c9a8eb619a999b))
+
 ## [0.1.0-alpha.128](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.127...v0.1.0-alpha.128) (2026-11-25)
 
 
