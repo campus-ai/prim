@@ -309,6 +309,23 @@ function readSelectedRelease(paths: HookRuntimePaths): SelectedRelease | null {
   return { name, dir, manifest };
 }
 
+/**
+ * The keyring loader of the selected hook runtime release, for prim code that
+ * has none of its own: the launchd daemon is staged as a single file.
+ */
+export function selectedHookRuntimeKeyringLoader(
+  options: PrimConfigDirectoryOptions = {},
+): string | undefined {
+  try {
+    const selected = readSelectedRelease(hookRuntimePaths(options));
+    if (!selected?.manifest.native) return undefined;
+    const loader = join(selected.dir, "native", "keyring.cjs");
+    return existsSync(loader) ? loader : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 type ReleaseEntry = { name: string; dir: string; mtimeMs: number };
 
 function releaseEntries(paths: HookRuntimePaths): ReleaseEntry[] {
