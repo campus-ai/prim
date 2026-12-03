@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.130](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.129...v0.1.0-alpha.130) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ingest:** refresh stale repository bindings before upload ([263d467](https://github.com/campus-ai/prim/commit/263d467bbb2b52e64b5d96916962ad9ef517af6d))
+
 ## [0.1.0-alpha.129](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.128...v0.1.0-alpha.129) (2026-12-01)
 
 
