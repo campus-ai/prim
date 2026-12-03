@@ -59,7 +59,9 @@ import {
   pendingJournalStats,
   sweepOrphanedDrainProgress,
 } from "./journal.js";
+import { isValidRepoSyncId, setRepoSyncId } from "./lib/activation.js";
 import { withFileLock } from "./lib/file-lock.js";
+import { githubRepositoryFullName } from "./lib/git.js";
 import { processIsAlive } from "./lib/process-liveness.js";
 import type { Move } from "./protocol/move.js";
 
@@ -88,6 +90,7 @@ const OPPORTUNISTIC_FLUSH_AFTER_MS = 60_000;
 // only after aging past this window — long enough that a live in-flight drain
 // (bounded by HTTP_TIMEOUT_MS) is never mistaken for an orphan.
 const ORPHAN_QUARANTINE_MS = 60_000;
+const MAX_BINDING_REFRESH_NAMES = 8;
 
 /**
  * Whether a batch already holding `count` moves and `bytes` raw line bytes
@@ -158,6 +161,84 @@ function collectionScopeRoots(batch: readonly Move[]): string[] {
     const root = typeof record.gitRoot === "string" ? record.gitRoot : record.cwd;
     return typeof root === "string" && root.length > 0 ? [root] : [];
   });
+}
+
+function repositoryEvidence(move: Move): { name: string; id: string } | undefined {
+  if (
+    !move.env ||
+    typeof move.env.repoFullName !== "string" ||
+    !move.env.repoFullName ||
+    typeof move.env.repoSyncId !== "string" ||
+    !move.env.repoSyncId ||
+    ("repositoryContext" in move && move.repositoryContext !== undefined)
+  ) {
+    return undefined;
+  }
+  return { name: move.env.repoFullName, id: move.env.repoSyncId };
+}
+
+function withRefreshedBinding(move: Move, bindings: Map<string, string | null>): Move {
+  const evidence = repositoryEvidence(move);
+  const currentId = evidence && bindings.get(evidence.name);
+  return currentId && currentId !== evidence?.id
+    ? { ...move, env: { ...move.env, repoSyncId: currentId } }
+    : move;
+}
+
+async function refreshRepositoryBindings(
+  moves: Move[],
+  client: CliClient,
+  bindings: Map<string, string | null>,
+  force = false,
+): Promise<boolean> {
+  const before = moves.map((move) => withRefreshedBinding(move, bindings));
+  const names = [
+    ...new Set(
+      moves.flatMap((move) => {
+        const evidence = repositoryEvidence(move);
+        return evidence && (force || !bindings.has(evidence.name)) ? [evidence.name] : [];
+      }),
+    ),
+  ];
+  if (names.length > MAX_BINDING_REFRESH_NAMES) return false;
+  await Promise.all(
+    names.map(async (name) => {
+      let currentId = bindings.get(name) ?? null;
+      try {
+        const result = await client.post(
+          "/api/cli/repositories/bind",
+          { repositoryFullName: name },
+          { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
+        );
+        if (
+          typeof result === "object" &&
+          result !== null &&
+          "repoSyncId" in result &&
+          isValidRepoSyncId(result.repoSyncId)
+        ) {
+          currentId = result.repoSyncId;
+          const gitRoot = moves.find((move) => repositoryEvidence(move)?.name === name)?.env
+            .gitRoot;
+          if (typeof gitRoot === "string") {
+            try {
+              if (githubRepositoryFullName(gitRoot) === name) {
+                setRepoSyncId(gitRoot, currentId, name);
+              }
+            } catch {
+              // A vanished checkout or unwritable local Git config does not block delivery.
+            }
+          }
+        }
+      } catch {
+        // Keep any previously verified binding if a forced refresh fails.
+      }
+      bindings.set(name, currentId);
+    }),
+  );
+  return moves.some(
+    (move, index) =>
+      withRefreshedBinding(move, bindings).env?.repoSyncId !== before[index].env?.repoSyncId,
+  );
 }
 
 function isVersionedInvalidMoveDisposition(body: unknown): boolean {
@@ -336,21 +417,44 @@ export async function drainFlushingPath(
     return delta;
   };
 
+  const refreshedBindings = new Map<string, string | null>();
+  const deliver = async (moves: Move[]): Promise<void> => {
+    const request = buildOrganizationBoundMoveRequest(
+      moves.map((move) => withRefreshedBinding(move, refreshedBindings)),
+      binding,
+    );
+    if (Buffer.byteLength(JSON.stringify(request)) > MAX_INGEST_REQUEST_BYTES) {
+      throw new IngestRequestTooLargeError();
+    }
+    const response = await client.post("/api/cli/moves/ingest", request, {
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+    requireDurableIngestAcknowledgement(response, moves.length, collectionScopeRoots(moves));
+  };
+
   const postBatch = async (batch: JournalEntry[]): Promise<DrainCounts> => {
     const moves = batch.map((entry) => entry.move);
+    await refreshRepositoryBindings(moves, client, refreshedBindings);
     try {
-      const request = buildOrganizationBoundMoveRequest(moves, binding);
-      if (Buffer.byteLength(JSON.stringify(request)) > MAX_INGEST_REQUEST_BYTES) {
-        throw new IngestRequestTooLargeError();
-      }
-      const response = await client.post("/api/cli/moves/ingest", request, {
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      });
-      requireDurableIngestAcknowledgement(response, moves.length, collectionScopeRoots(moves));
+      await deliver(moves);
     } catch (error) {
-      const reason = deadLetterReason(error);
-      if (!(reason || mayBeBatchSizeFailure(error))) {
-        throw error;
+      let failure: unknown = error;
+      if (
+        error instanceof HttpError &&
+        error.status === 500 &&
+        (await refreshRepositoryBindings(moves, client, refreshedBindings, true))
+      ) {
+        try {
+          await deliver(moves);
+          recordProgress(batch.at(-1)?.end);
+          return reportProgress({ flushed: batch.length, quarantined: 0 });
+        } catch (retryError) {
+          failure = retryError;
+        }
+      }
+      const reason = deadLetterReason(failure);
+      if (!(reason || mayBeBatchSizeFailure(failure))) {
+        throw failure;
       }
       if (batch.length > 1) {
         // Ingest rejects a batch atomically. Bisect closed permanent
@@ -367,7 +471,7 @@ export async function drainFlushingPath(
       if (!reason) {
         // A single move is never dead-lettered for a transient failure; the
         // rotation stays on disk for the next sweep.
-        throw error;
+        throw failure;
       }
       const [entry] = batch;
       const quarantined = quarantineMove(
