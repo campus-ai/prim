@@ -8,6 +8,7 @@
  * network drain itself is exercised by the release smoke; these pin the pure
  * pieces.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -84,6 +85,7 @@ import {
   listFlushingInDir,
   readMovesFromPath,
 } from "./journal.js";
+import { localGitConfigValue } from "./lib/activation.js";
 import type { Move } from "./protocol/move.js";
 
 const binding: CurrentOrganizationBinding = {
@@ -842,6 +844,108 @@ describe("flush replay stability", () => {
     });
     expect(delivered).toEqual(moves.map((item) => item.moveId));
     expect(existsSync(flushing)).toBe(false);
+    expect(existsSync(deadLetterDirectoryForRotation(flushing))).toBe(false);
+  });
+
+  it("refreshes a stale repository id from the captured name without rewriting the journal", async () => {
+    const flushing = join(dir, "journal.ndjson.flushing.1.2");
+    const gitRoot = join(dir, "checkout");
+    mkdirSync(gitRoot);
+    execFileSync("git", ["init", "--quiet"], { cwd: gitRoot });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/owner/current.git"], {
+      cwd: gitRoot,
+    });
+    execFileSync("git", ["config", "--local", "prim.repoSyncId", "repo-old"], {
+      cwd: gitRoot,
+    });
+    execFileSync("git", ["config", "--local", "prim.repoSyncRepository", "owner/current"], {
+      cwd: gitRoot,
+    });
+    const captured = move("stale-binding");
+    captured.env = {
+      ...captured.env,
+      gitRoot,
+      repoSyncId: "repo-old",
+      repoFullName: "owner/current",
+    };
+    appendMoveToPath(flushing, captured);
+    appendMoveToPath(flushing, { ...captured, moveId: "stale-binding-peer" });
+    const original = readFileSync(flushing, "utf8");
+    const sent: string[] = [];
+    const post = vi.fn().mockImplementation(async (path: string, body: { batch?: Move[] }) => {
+      if (path === "/api/cli/repositories/bind") {
+        expect(readFileSync(flushing, "utf8")).toBe(original);
+        return { repoSyncId: "repo-current" };
+      }
+      const id = body.batch?.[0].env.repoSyncId;
+      sent.push(id ?? "");
+      if (id === "repo-old") throw new HttpError(500, "Server Error", null);
+      return {
+        disposition: "persisted",
+        acknowledged: body.batch?.length,
+        accepted: body.batch?.length,
+      };
+    });
+    await expect(drainFlushingPath(flushing, { get: vi.fn(), post })).resolves.toEqual({
+      flushed: 2,
+      quarantined: 0,
+    });
+    expect(sent).toEqual(["repo-current"]);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(captured.env.repoSyncId).toBe("repo-old");
+    expect(localGitConfigValue(gitRoot, "prim.repoSyncId")).toBe("repo-current");
+    expect(existsSync(flushing)).toBe(false);
+  });
+
+  it("rechecks a repository binding after a server fault and retries when it changed", async () => {
+    const flushing = join(dir, "journal.ndjson.flushing.1.2");
+    const captured = move("binding-changed-during-drain");
+    captured.env = {
+      ...captured.env,
+      repoSyncId: "repo-old",
+      repoFullName: "owner/current",
+    };
+    appendMoveToPath(flushing, captured);
+    let bindCount = 0;
+    const sent: string[] = [];
+    const post = vi.fn().mockImplementation(async (path: string, body: { batch?: Move[] }) => {
+      if (path === "/api/cli/repositories/bind") {
+        bindCount += 1;
+        return { repoSyncId: bindCount === 1 ? "repo-old" : "repo-current" };
+      }
+      const id = body.batch?.[0].env.repoSyncId;
+      sent.push(id ?? "");
+      if (id === "repo-old") throw new HttpError(500, "Server Error", null);
+      return { disposition: "persisted", acknowledged: 1, accepted: 1 };
+    });
+
+    await expect(drainFlushingPath(flushing, { get: vi.fn(), post })).resolves.toEqual({
+      flushed: 1,
+      quarantined: 0,
+    });
+    expect(sent).toEqual(["repo-old", "repo-current"]);
+    expect(bindCount).toBe(2);
+    expect(existsSync(flushing)).toBe(false);
+  });
+
+  it("retains a conflicting move when the captured repository cannot be rebound", async () => {
+    const flushing = join(dir, "journal.ndjson.flushing.1.2");
+    const captured = move("unresolved-binding");
+    captured.env = {
+      ...captured.env,
+      repoSyncId: "repo-old",
+      repoFullName: "owner/missing",
+    };
+    appendMoveToPath(flushing, captured);
+    const post = vi
+      .fn()
+      .mockImplementation((path: string) =>
+        Promise.reject(new HttpError(path.endsWith("/bind") ? 404 : 500, "Unavailable", null)),
+      );
+    await expect(drainFlushingPath(flushing, { get: vi.fn(), post })).rejects.toThrow(
+      "Unavailable",
+    );
+    expect(readMovesFromPath(flushing)).toEqual([captured]);
     expect(existsSync(deadLetterDirectoryForRotation(flushing))).toBe(false);
   });
 
