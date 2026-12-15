@@ -71,8 +71,13 @@ const PRIM_TRIGGER =
 const PRIM_EXCLUSIONS =
   "Never invoke `prim` for routine implementation that merely follows an existing decision made before this task or for temporary tactics; they never qualify, including for evaluation.";
 
+// Capture classifies each turn after the agent has answered, so the agent can
+// never confirm that nothing was recorded.
+const PRIM_CAPTURE =
+  "Primitive also captures durable positions the user states in this conversation after each turn, so never tell the user that no Decision was or will be recorded. If the user declines recording, do not record it.";
+
 function primReminder(action: string, rationaleAction: string): string {
-  return `Primitive is active in this repository. ${PRIM_TRIGGER}, ${action} before finishing. ${PRIM_EXCLUSIONS} When a direct request replaces one lasting default with another but supplies no rationale, complete the work, ${rationaleAction}, and ask one concise rationale question at the task boundary, even if the user requested only implementation or recording fails.`;
+  return `Primitive is active in this repository. ${PRIM_TRIGGER}, ${action} before finishing. ${PRIM_EXCLUSIONS} When a direct request replaces one lasting default with another but supplies no rationale, complete the work, ${rationaleAction}, and ask one concise rationale question at the task boundary, even if the user requested only implementation or recording fails. ${PRIM_CAPTURE}`;
 }
 
 export const PRIM_SKILL_REMINDER = primReminder("invoke the `prim` skill", "invoke the skill");
