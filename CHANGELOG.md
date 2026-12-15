@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.131](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.130...v0.1.0-alpha.131) (2026-12-15)
+
+
+### Bug Fixes
+
+* **skill:** stop agents claiming no Decision was recorded ([#475](https://github.com/campus-ai/prim/issues/475)) ([19827d5](https://github.com/campus-ai/prim/commit/19827d5e28216f0c3d5057907c0698d7d7097346))
+
 ## [0.1.0-alpha.130](https://github.com/campus-ai/prim/compare/v0.1.0-alpha.129...v0.1.0-alpha.130) (2026-12-03)
 
 
