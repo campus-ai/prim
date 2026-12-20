@@ -587,6 +587,7 @@ describe("packaged author story", () => {
     // Like native Codex, publish app-server-control.sock as a rendezvous symlink
     // to a shorter socket path: macOS caps socket paths at 104 bytes, and its
     // default tmpdir is too long to hold the full rendezvous path directly.
+    // s.sock still sits under tmpdir, so a TMPDIR much over 70 bytes fails to bind.
     const socket = join(hostRoot, "s.sock");
     await new Promise<void>((done, fail) => {
       ws.once("error", fail);
