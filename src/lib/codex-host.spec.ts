@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,13 +23,11 @@ async function host(
     loaded?: string[];
     fail?: string;
     stall?: boolean;
+    direct?: boolean;
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "prim-codex-"));
-  // Like native Codex, publish a rendezvous symlink to a short socket path so
-  // the socket name stays below macOS's 104-byte limit under a long tmpdir.
-  const socketRoot = mkdtempSync(join(tmpdir(), "pcx-"));
-  roots.push(root, socketRoot);
+  roots.push(root);
   vi.stubEnv("CODEX_HOME", root);
   vi.stubEnv("CODEX_THREAD_ID", "calling-session");
   const dir = join(root, "app-server-control");
@@ -72,9 +70,16 @@ async function host(
       socket.send(JSON.stringify({ id: request.id, result }));
     });
   });
-  const socket = join(socketRoot, "s.sock");
-  await new Promise<void>((done) => server.listen(socket, done));
-  symlinkSync(socket, join(dir, "app-server-control.sock"));
+  // Like native Codex, publish app-server-control.sock as a rendezvous symlink
+  // to a shorter socket path: macOS caps socket paths at 104 bytes, and its
+  // default tmpdir is too long to hold the full rendezvous path directly.
+  const alias = join(dir, "app-server-control.sock");
+  const socket = options.direct ? alias : join(root, "s.sock");
+  await new Promise<void>((done, fail) => {
+    ws.once("error", fail);
+    server.listen(socket, done);
+  });
+  if (!options.direct) symlinkSync(socket, alias);
   return requests;
 }
 
@@ -111,14 +116,12 @@ describe.skipIf(process.platform === "win32")("Codex native hook refresh", () =>
     expect(codexHostGuidance(result)).toContain("Do not ask for trust again");
   });
 
-  it("follows Codex's owned rendezvous symlink to the actual socket", async () => {
-    await host();
-    const socket = join(
-      process.env.CODEX_HOME as string,
-      "app-server-control",
-      "app-server-control.sock",
-    );
-    expect(lstatSync(socket).isSymbolicLink()).toBe(true);
+  // The other cases reach the host through the rendezvous symlink.
+  it.skipIf(
+    join(realpathSync(tmpdir()), "prim-codex-XXXXXX/app-server-control/app-server-control.sock")
+      .length >= 104,
+  )("connects to a socket bound directly at the rendezvous path", async () => {
+    await host({ direct: true });
     expect((await inspectCodexHost(true)).reload).toBe("refreshed");
   });
 

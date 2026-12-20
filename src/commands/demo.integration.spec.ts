@@ -548,10 +548,7 @@ describe("packaged author story", () => {
     const f = fixture();
     const api = await serveStory(f);
     const hostRoot = mkdtempSync(join(tmpdir(), "prim-demo-host-"));
-    // Like native Codex, publish a rendezvous symlink to a short socket path so
-    // the socket name stays below macOS's 104-byte limit under a long tmpdir.
-    const socketRoot = mkdtempSync(join(tmpdir(), "pdh-"));
-    roots.push(hostRoot, socketRoot);
+    roots.push(hostRoot);
     f.env.CODEX_HOME = hostRoot;
     const socketDir = join(hostRoot, "app-server-control");
     mkdirSync(socketDir);
@@ -587,8 +584,14 @@ describe("packaged author story", () => {
         socket.send(JSON.stringify({ id: request.id, result }));
       }),
     );
-    const socket = join(socketRoot, "s.sock");
-    await new Promise<void>((done) => host.listen(socket, done));
+    // Like native Codex, publish app-server-control.sock as a rendezvous symlink
+    // to a shorter socket path: macOS caps socket paths at 104 bytes, and its
+    // default tmpdir is too long to hold the full rendezvous path directly.
+    const socket = join(hostRoot, "s.sock");
+    await new Promise<void>((done, fail) => {
+      ws.once("error", fail);
+      host.listen(socket, done);
+    });
     symlinkSync(socket, join(socketDir, "app-server-control.sock"));
     const install = (await f.run(["codex", "install"])).json;
     expect(install.host).toMatchObject({ reload: "refreshed", trust: "trusted" });
