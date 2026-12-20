@@ -1,5 +1,6 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
@@ -24,9 +25,11 @@ async function host(
     stall?: boolean;
   } = {},
 ) {
-  // Keep Unix socket names below macOS's 104-byte limit.
-  const root = mkdtempSync("/tmp/prim-codex-");
-  roots.push(root);
+  const root = mkdtempSync(join(tmpdir(), "prim-codex-"));
+  // Like native Codex, publish a rendezvous symlink to a short socket path so
+  // the socket name stays below macOS's 104-byte limit under a long tmpdir.
+  const socketRoot = mkdtempSync(join(tmpdir(), "pcx-"));
+  roots.push(root, socketRoot);
   vi.stubEnv("CODEX_HOME", root);
   vi.stubEnv("CODEX_THREAD_ID", "calling-session");
   const dir = join(root, "app-server-control");
@@ -69,7 +72,9 @@ async function host(
       socket.send(JSON.stringify({ id: request.id, result }));
     });
   });
-  await new Promise<void>((done) => server.listen(join(dir, "app-server-control.sock"), done));
+  const socket = join(socketRoot, "s.sock");
+  await new Promise<void>((done) => server.listen(socket, done));
+  symlinkSync(socket, join(dir, "app-server-control.sock"));
   return requests;
 }
 
@@ -113,9 +118,7 @@ describe.skipIf(process.platform === "win32")("Codex native hook refresh", () =>
       "app-server-control",
       "app-server-control.sock",
     );
-    const target = join(process.env.CODEX_HOME as string, "native.sock");
-    renameSync(socket, target);
-    symlinkSync(target, socket);
+    expect(lstatSync(socket).isSymbolicLink()).toBe(true);
     expect((await inspectCodexHost(true)).reload).toBe("refreshed");
   });
 
@@ -157,7 +160,7 @@ describe.skipIf(process.platform === "win32")("Codex native hook refresh", () =>
   });
 
   it("does not connect to a regular file masquerading as the host socket", async () => {
-    const root = mkdtempSync("/tmp/prim-codex-");
+    const root = mkdtempSync(join(tmpdir(), "prim-codex-"));
     roots.push(root);
     vi.stubEnv("CODEX_HOME", root);
     mkdirSync(join(root, "app-server-control"));
